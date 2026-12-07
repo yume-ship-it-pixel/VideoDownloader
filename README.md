@@ -23,7 +23,7 @@ GUI-приложение для пакетного скачивания виде
 
 ### Вариант 1: Готовая сборка (рекомендуется)
 
-1. Скачайте последнюю версию из раздела [Releases](https://github.com/ВАШ_НИК/VideoDownloader/releases)
+1. Скачайте последнюю версию из раздела [Releases](https://github.com/yume-ship-it-pixel/VideoDownloader/releases)
    - Windows: `downloader.exe`
    - Linux: `downloader`
 2. Установите **yt-dlp**
