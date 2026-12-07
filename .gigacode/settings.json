@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3 downloader.py *)",
+      "Bash(sleep *)",
+      "Bash(yt-dlp *)",
+      "Bash(python3 -c \"import py_compile; py_compile.compile('downloader.py', doraise=True)\" *)",
+      "Bash(stdbuf *)",
+      "Bash(env)",
+      "Bash(ss *)",
+      "Bash(netstat *)",
+      "Bash(ps *)",
+      "Bash(grep *)",
+      "Bash(echo *)",
+      "Bash(cat *)",
+      "Bash(python3 -m json.tool *)",
+      "Bash(find *)",
+      "Bash(curl *)",
+      "Bash(ls *)",
+      "Bash(which *)",
+      "Bash(python3 -c \"\nimport sqlite3, glob, os\nfor f in glob.glob(os.path.expanduser('~/.config/mozilla/firefox/*/cookies.sqlite')):\n    conn = sqlite3.connect(f)\n    c = conn.cursor()\n    c.execute(\\\"SELECT name, value FROM moz_cookies WHERE host LIKE '%youtube%' LIMIT 3\\\")\n    rows = c.fetchall()\n    print(f'File: {f}')\n    print(f'Found {len(rows)} youtube cookies')\n    for r in rows:\n        print(f'  {r[0]}={r[1][:20]}...')\n    conn.close()\n\" *)",
+      "Bash(pip3 install *)",
+      "Bash(mkdir *)",
+      "Agent(general-purpose)"
+    ]
+  },
+  "$version": 4
+}
