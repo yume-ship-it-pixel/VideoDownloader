@@ -61,10 +61,18 @@ class VideoDownloaderApp:
         self.status_text = tk.StringVar(value="Готов к загрузке")
         self.current_process = None  # текущий subprocess
 
+        # Прозондированные маршруты: direct — полноценный кандидат, а не «пусто».
+        # Прокси-кандидаты детектируются (socks5:// детекта → socks5h://, DNS через прокси).
+        self.route_candidates = []   # list[dict]: kind ∈ {"direct","proxy"}, url (для --proxy), label
+        self.route_alive = {}        # route_key -> bool (только в памяти, не персистится)
+        self.route_stale = set()     # route_key, помеченные мёртвыми после провала URL
+        self.route_probe_done = False
+
         self._load_settings()
         self._setup_styles()
         self.setup_ui()
         self._check_dependencies()
+        self.startup_route_probe()
 
     def _settings_path(self):
         return os.path.join(os.path.expanduser("~"), ".vibe-downloader.json")
@@ -259,6 +267,179 @@ class VideoDownloaderApp:
     def _set_status(self, message):
         self.root.after(0, lambda m=message: self.status_text.set(m))
 
+    # ── route probing: «zapret подхватился» = живой прямой маршрут без --proxy ──
+    def _route_key(self, route):
+        return f"{route['kind']}:{route['url'] or 'direct'}"
+
+    def _normalize_detected_socks(self, url):
+        """Для детектированных (не введённых вручную) SOCKS-кандидатов DNS резолвим через прокси."""
+        if url and url.startswith("socks5://") and ("127.0.0.1" in url or "localhost" in url):
+            return "socks5h://" + url[len("socks5://"):]
+        return url
+
+    def _easyzapret_dir(self):
+        p = os.path.join(os.path.expanduser("~"), "apps", "easyzapret")
+        return p if os.path.isdir(p) else None
+
+    def _tcp_probe(self, host, port, timeout=3):
+        try:
+            s = socket.create_connection((host, port), timeout=timeout)
+            s.close()
+            return True
+        except Exception:
+            return False
+
+    def _proxy_probe_curl(self, url):
+        """Быстрая проверка прокси через curl (если curl есть). None — curl отсутствует."""
+        if not shutil.which("curl"):
+            return None
+        try:
+            r = subprocess.run(
+                ["curl", "-x", url, "--connect-timeout", "3", "-o", "/dev/null", "-s", "-w", "%{http_code}", "https://www.youtube.com"],
+                capture_output=True, text=True, timeout=10,
+            )
+            return bool(r.returncode == 0 and r.stdout.strip())
+        except Exception:
+            return False
+
+    def _yt_dlp_probe(self, route):
+        """Авторитетная проба маршрута сухим прогоном yt-dlp (ловит DPI-RST, чего connect() не видит)."""
+        test_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        cmd = ["yt-dlp", "--no-warnings", "--socket-timeout", "15", "--print", "title"]
+        if route["kind"] == "proxy" and route["url"]:
+            cmd += ["--proxy", route["url"]]
+        cmd += [test_url]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            return r.returncode == 0 and r.stdout.strip()
+        except Exception:
+            return False
+
+    def _build_route_candidates(self):
+        candidates = []
+        seen = set()
+
+        def add(kind, url, label):
+            key = f"{kind}:{url or 'direct'}"
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append({"kind": kind, "url": url, "label": label})
+
+        # 1. поле пользователя — как ввёл, так и уходит (не переписываем scheme)
+        user_proxy = self.proxy_var.get().strip()
+        if user_proxy:
+            add("proxy", user_proxy, f"прокси из поля: {user_proxy}")
+
+        # 2. сохранённый прокси из ~/.vibe-downloader.json (секрет-adjacent, только в память)
+        try:
+            sp = self._settings_path()
+            if os.path.exists(sp):
+                with open(sp) as f:
+                    saved = json.load(f).get("proxy", "").strip()
+                if saved and saved != user_proxy:
+                    add("proxy", saved, f"сохранённый прокси: {saved}")
+        except Exception:
+            pass
+
+        # 3. env-переменные (без учёта регистра)
+        for var in ("https_proxy", "http_proxy", "all_proxy"):
+            val = os.environ.get(var) or os.environ.get(var.upper())
+            if val and val.strip():
+                add("proxy", val.strip(), f"env {var}: {val.strip()}")
+                break
+
+        # 4. Hiddify SOCKS5 127.0.0.1:12334 (если порт открыт)
+        if self._tcp_probe("127.0.0.1", 12334):
+            add("proxy", self._normalize_detected_socks("socks5://127.0.0.1:12334"), "hiddify socks5 127.0.0.1:12334")
+
+        # 5. zapret tpws 127.0.0.1:1080 (если порт открыт); easyzapret — только read-only признак схемы
+        easy = self._easyzapret_dir()
+        if self._tcp_probe("127.0.0.1", 1080):
+            label = "zapret tpws 127.0.0.1:1080" if easy else "локальный прокси 127.0.0.1:1080"
+            add("proxy", self._normalize_detected_socks("socks5://127.0.0.1:1080"), label)
+        elif easy:
+            self._log_raw(f"  ℹ️  easyzapret найден ({easy}), но порт 1080 не слушает")
+
+        # 6. системный прокси (Windows/Linux — существующие детекты)
+        sys_proxy = self._detect_windows_proxy() or self._detect_linux_proxy()
+        if sys_proxy and sys_proxy.strip():
+            add("proxy", sys_proxy.strip(), f"системный: {sys_proxy.strip()}")
+
+        # 7. прямое соединение — всегда кандидат в конце (это и есть «zapret подхватился»)
+        add("direct", None, "прямое соединение")
+        return candidates
+
+    def _ensure_candidates(self):
+        if not self.route_candidates:
+            self.route_candidates = self._build_route_candidates()
+
+    def _active_route(self):
+        self._ensure_candidates()
+        for route in self.route_candidates:
+            if self._route_key(route) in self.route_stale:
+                continue
+            if self.route_alive.get(self._route_key(route), True):
+                return route
+        # все прокси мертвы — последний шанс: прямое соединение всегда выбираемо
+        for route in self.route_candidates:
+            if route["kind"] == "direct":
+                self.route_stale.discard(self._route_key(route))
+                return route
+        return {"kind": "direct", "url": None, "label": "прямое соединение"}
+
+    def _probe_all_routes(self, log_table=False):
+        """Дешёвая проба всех кандидатов + авторитетный yt-dlp dry-run первого живого."""
+        self._ensure_candidates()
+        if log_table:
+            self._log_raw("\n🔍 Проверка маршрутов:")
+        alive = {}
+        for route in self.route_candidates:
+            key = self._route_key(route)
+            if route["kind"] == "direct":
+                ok = self._tcp_probe("www.youtube.com", 443, 3) or self._tcp_probe("twitch.tv", 443, 3)
+            else:
+                host, port = "127.0.0.1", 1080
+                url = route["url"] or ""
+                host_port = url.split("://", 1)[1] if "://" in url else url
+                if ":" in host_port:
+                    host, port_s = host_port.rsplit(":", 1)
+                    try:
+                        port = int(port_s)
+                    except Exception:
+                        port = 1080
+                else:
+                    host = host_port
+                ok = self._tcp_probe(host or "127.0.0.1", port, 3)
+                if ok:
+                    curl_ok = self._proxy_probe_curl(route["url"])
+                    if curl_ok is False:
+                        ok = False
+            alive[key] = bool(ok)
+            if log_table:
+                self._log_raw(f"  {'✅' if ok else '❌'} {route['label']}", "logSuccess" if ok else "logWarning")
+        self.route_alive = alive
+
+        winner = self._active_route()
+        if winner:
+            if not self._yt_dlp_probe(winner):
+                self.route_alive[self._route_key(winner)] = False
+                if log_table:
+                    self._log_raw(f"  ⚠️  маршрут {winner['label']}: TCP ок, yt-dlp fail", "logWarning")
+            elif log_table:
+                self._log_raw(f"  🏆 рабочий маршрут: {winner['label']}", "logSuccess")
+        self.route_probe_done = True
+
+    def startup_route_probe(self):
+        """Зонд маршрутов при старте (daemon-поток, UI не блокирует). cancel_event не ждёт."""
+        def run():
+            self._probe_all_routes(log_table=False)
+            winner = self._active_route()
+            label = winner["label"] if winner else "нет рабочего маршрута"
+            self._set_status(f"Маршрут: {label}")
+
+        threading.Thread(target=run, daemon=True).start()
+
     # ── UI builder ───────────────────────────────────────────────────
     def setup_ui(self):
         padding = 16
@@ -379,47 +560,21 @@ class VideoDownloaderApp:
         self.btn_cancel.config(state=tk.DISABLED)
 
     def test_proxy(self):
-        proxy = self.proxy_var.get().strip()
-        if not proxy:
-            messagebox.showwarning("Внимание", "Сначала введите адрес прокси!")
-            return
-        self._log_raw(f"\n🔍 Тест прокси: {proxy}")
-        import socket
-        try:
-            # Проверяем TCP-соединение
-            host_port = proxy.split("://")[-1]
-            host, port = host_port.rsplit(":", 1) if ":" in host_port else (host_port, "1080")
-            port = int(port)
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(5)
-            s.connect((host, port))
-            s.close()
-            self._log_raw("  ✅ Прокси доступен (TCP соединение установлено)")
-            # Проверяем выход в интернет
-            if not shutil.which("curl"):
-                self._log_raw("  ❌ curl не найден — установите curl для проверки прокси")
-                return
-            import subprocess
-            result = subprocess.run(
-                ["curl", "-x", proxy, "--connect-timeout", "5", "-o", "/dev/null", "-s", "-w", "%{http_code}", "https://www.youtube.com"],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                self._log_raw(f"  ✅ YouTube доступен (HTTP {result.stdout.strip()})")
-            else:
-                self._log_raw(f"  ⚠️  curl вернул: {result.stdout.strip() or 'нет ответа'}")
-                if result.stderr.strip():
-                    self._log_raw(f"  ⚠️  Ошибка: {result.stderr.strip()[:200]}")
-        except subprocess.TimeoutExpired:
-            self._log_raw("  ❌ Таймаут подключения к прокси")
-        except Exception as e:
-            self._log_raw(f"  ❌ Ошибка: {e}")
+        self._probe_all_routes(log_table=True)
+        winner = self._active_route()
+        label = winner["label"] if winner else "нет рабочего маршрута"
+        messagebox.showinfo("Маршруты", f"Рабочий маршрут: {label}\n\nПолная таблица — в журнале процесса.")
 
     def setup_zapret_dns(self):
         """Устанавливает iptables правила для перенаправления DNS на zapret (только Linux)."""
         if os.name == "nt":
             self._log_raw("  ⚠️  zapret DNS доступен только на Linux")
             messagebox.showwarning("Внимание", "zapret DNS работает только на Linux")
+            return
+        # Дешёвая проверка, что byedns вообще слушает — иначе не врём молча
+        if not self._tcp_probe("127.0.0.1", 53, 2):
+            self._log_raw("  ❌ zapret DNS не найден на 127.0.0.1:53 — правила не ставятся")
+            messagebox.showwarning("Внимание", "zapret DNS не слушает 127.0.0.1:53.\nСначала запустите zapret/easyzapret.")
             return
         import subprocess
         udp_rule = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53",
@@ -543,98 +698,122 @@ class VideoDownloaderApp:
                 self._set_status(f"Обработка: {url[:60]}…")
                 self._set_progress(0)
 
-                # Формируем команду yt-dlp
-                command = ["yt-dlp", "--newline", "--no-warnings",
-                           "--socket-timeout", "120",
-                           "--retries", "5",
-                           "--fragment-retries", "5",
-                           "--concurrent-fragments", "4",
-                           "-w"]
+                # Кандидаты маршрутов для этого URL (stale пропускаются; direct — последний шанс)
+                self._ensure_candidates()
+                route_list = [r for r in self.route_candidates if self._route_key(r) not in self.route_stale]
+                if not route_list:
+                    direct = next((r for r in self.route_candidates if r["kind"] == "direct"), None)
+                    route_list = [direct] if direct else []
 
-                # Прокси (если задан)
-                proxy = self.proxy_var.get().strip()
-                if proxy:
-                    command.extend(["--proxy", proxy])
-
-                # Cookies из Firefox — yt-dlp сам прочитает (только если Firefox установлен и cookies есть)
-                if shutil.which("firefox") or self._firefox_cookies_exist():
-                    command.extend(["--cookies-from-browser", "firefox"])
-
-                # Настройки качества
-                if self.audio_only_var.get():
-                    command.extend(["-x", "--audio-format", "mp3"])
-                else:
-                    quality = self.quality_var.get()
-                    fmt = self._QUALITY_MAP.get(quality, "bestvideo+bestaudio")
-                    command.extend(["-f", fmt, "--merge-output-format", "mp4"])
-
-                # Путь сохранения
-                command.extend(["-o", f"{folder}/%(title)s.%(ext)s", url])
-
-                # Retry loop — если прокси оборвал соединение, перезапускаем
-                max_retries = 3
-                for attempt in range(max_retries):
-                    if self.cancel_event.is_set():
+                url_ok = False
+                for route_idx, route in enumerate(route_list):
+                    if self.cancel_event.is_set() or url_ok:
                         break
 
-                    try:
-                        process = subprocess.Popen(
-                            command,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT,
-                            bufsize=1,
-                            text=False
-                        )
-                        self.current_process = process
+                    self._log_raw(f"  🧭 [{route_idx+1}/{len(route_list)}] маршрут: {route['label']}")
+                    self._set_status(f"Маршрут: {route['label']}")
 
-                        for raw_line in iter(process.stdout.readline, b""):
-                            if self.cancel_event.is_set():
-                                process.terminate()
+                    # Формируем команду yt-dlp для этого маршрута
+                    command = ["yt-dlp", "--newline", "--no-warnings",
+                               "--socket-timeout", "120",
+                               "--retries", "5",
+                               "--fragment-retries", "5",
+                               "--concurrent-fragments", "4",
+                               "-w"]
+                    # --proxy только при proxy-маршруте; direct идёт без флага (системный DNS уже через byedns DNAT)
+                    if route["kind"] == "proxy" and route["url"]:
+                        command.extend(["--proxy", route["url"]])
+
+                    # Cookies из Firefox — yt-dlp сам прочитает (только если Firefox установлен и cookies есть)
+                    if shutil.which("firefox") or self._firefox_cookies_exist():
+                        command.extend(["--cookies-from-browser", "firefox"])
+
+                    # Настройки качества
+                    if self.audio_only_var.get():
+                        command.extend(["-x", "--audio-format", "mp3"])
+                    else:
+                        quality = self.quality_var.get()
+                        fmt = self._QUALITY_MAP.get(quality, "bestvideo+bestaudio")
+                        command.extend(["-f", fmt, "--merge-output-format", "mp4"])
+
+                    # Путь сохранения
+                    command.extend(["-o", f"{folder}/%(title)s.%(ext)s", url])
+
+                    # Retry loop — 3 попытки внутри одного маршрута, потом смена маршрута
+                    max_retries = 3
+                    for attempt in range(max_retries):
+                        if self.cancel_event.is_set():
+                            break
+
+                        try:
+                            process = subprocess.Popen(
+                                command,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                bufsize=1,
+                                text=False
+                            )
+                            self.current_process = process
+
+                            for raw_line in iter(process.stdout.readline, b""):
+                                if self.cancel_event.is_set():
+                                    process.terminate()
+                                    break
+                                try:
+                                    line = raw_line.decode("utf-8", errors="replace").strip()
+                                except Exception:
+                                    continue
+
+                                m = re.search(r'\[download\]\s+([\d.]+)%', line)
+                                if m:
+                                    pct = float(m.group(1))
+                                    self.root.after(0, lambda p=pct: self._set_progress(p))
+                                    self.root.after(0, lambda s=f"  ⬇ {pct:.1f}%": self._log_raw(s))
+                                    continue
+
+                                if "[ffmpeg]" in line or "[Merger]" in line:
+                                    self.root.after(0, lambda l=line: self._log_raw(f"  🔄 {l}"))
+                                    continue
+
+                                if "has already been downloaded" in line:
+                                    self.root.after(0, lambda: self.progress_value.set(100.0))
+                                    self.root.after(0, lambda: self.log_success("  ✅ Уже скачано."))
+                                    continue
+
+                                if line and not line.startswith(" "):
+                                    self.root.after(0, lambda l=line: self._log_raw(f"  {l}"))
+
+                            process.wait()
+                            self.current_process = None
+
+                            if process.returncode == 0:
+                                url_ok = True  # Успех
                                 break
-                            try:
-                                line = raw_line.decode("utf-8", errors="replace").strip()
-                            except Exception:
-                                continue
+                            elif attempt < max_retries - 1:
+                                wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
+                                self.root.after(0, lambda w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries})..."))
+                                time.sleep(wait_time)
+                            else:
+                                self.root.after(0, lambda rc=process.returncode, lbl=route["label"]: self._log_raw(f"  ❌ Ошибка yt-dlp (код {rc}) на маршруте {lbl}."))
 
-                            m = re.search(r'\[download\]\s+([\d.]+)%', line)
-                            if m:
-                                pct = float(m.group(1))
-                                self.root.after(0, lambda p=pct: self._set_progress(p))
-                                self.root.after(0, lambda s=f"  ⬇ {pct:.1f}%": self._log_raw(s))
-                                continue
+                        except Exception as e:
+                            self.current_process = None
+                            if attempt < max_retries - 1:
+                                wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
+                                self.root.after(0, lambda err=e, w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries}): {err}"))
+                                time.sleep(wait_time)
+                            else:
+                                self.root.after(0, lambda err=e, lbl=route["label"]: self._log_raw(f"  ❌ Системная ошибка на маршруте {lbl}: {err}"))
 
-                            if "[ffmpeg]" in line or "[Merger]" in line:
-                                self.root.after(0, lambda l=line: self._log_raw(f"  🔄 {l}"))
-                                continue
+                    if not url_ok and not self.cancel_event.is_set() and route_idx + 1 < len(route_list):
+                        self.route_stale.add(self._route_key(route))
+                        self._log_raw(f"  🔄 маршрут {route['label']} мёртв → {route_list[route_idx+1]['label']} (перепроверяю в фоне)", "logWarning")
+                        threading.Thread(target=self._probe_all_routes, kwargs={"log_table": False}, daemon=True).start()
 
-                            if "has already been downloaded" in line:
-                                self.root.after(0, lambda: self.progress_value.set(100.0))
-                                self.root.after(0, lambda: self.log_success("  ✅ Уже скачано."))
-                                continue
-
-                            if line and not line.startswith(" "):
-                                self.root.after(0, lambda l=line: self._log_raw(f"  {l}"))
-
-                        process.wait()
-                        self.current_process = None
-
-                        if process.returncode == 0:
-                            break  # Успех
-                        elif attempt < max_retries - 1:
-                            wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
-                            self.root.after(0, lambda w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries})..."))
-                            time.sleep(wait_time)
-                        else:
-                            self.root.after(0, lambda rc=process.returncode: self._log_raw(f"  ❌ Ошибка yt-dlp (код {rc})."))
-
-                    except Exception as e:
-                        self.current_process = None
-                        if attempt < max_retries - 1:
-                            wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
-                            self.root.after(0, lambda err=e, w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries}): {err}"))
-                            time.sleep(wait_time)
-                        else:
-                            self.root.after(0, lambda err=e: self._log_raw(f"  ❌ Системная ошибка: {err}"))
+                if not url_ok and not self.cancel_event.is_set():
+                    if route_list:
+                        self.route_stale.add(self._route_key(route_list[-1]))
+                    self._log_raw("  ⛔ все маршруты исчерпаны, URL пропущен", "logError")
 
                 # Прогресс по задачам
                 task_percent = ((idx + 1) / total) * 100
@@ -653,9 +832,12 @@ class VideoDownloaderApp:
             self.root.after(0, lambda: self.btn_download.config(state=tk.NORMAL, text="▶  Скачать"))
             self.root.after(0, lambda: self.btn_cancel.config(state=tk.DISABLED))
 
-    def _log_raw(self, message):
+    def _log_raw(self, message, tag=None):
         """Безопасная запись в лог из любого потока (через root.after)."""
-        self.log(message)
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, lambda m=message, t=tag: self._log_raw(m, t))
+            return
+        self.log(message, tag)
 
     def _on_progress_change(self, *_args):
         """Обновление статусного лейбла при изменении прогресс-бара."""
