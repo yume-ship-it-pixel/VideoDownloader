@@ -68,6 +68,8 @@ class VideoDownloaderApp:
         self.route_stale = set()     # route_key, помеченные мёртвыми после провала URL
         self.route_probe_done = False
         self.last_error_line = ""    # последняя строка yt-dlp — для диагностики
+        self.zapret_dnat_target = "127.0.0.54:53"  # куда DNAT: byedns (определяется при установке)
+        self.zapret_dnat_attempted = False
 
         self._load_settings()
         self._setup_styles()
@@ -414,6 +416,155 @@ class VideoDownloaderApp:
             return host or None, port
         return host_port or None, None
 
+    def _dns_build_query(self, name):
+        import struct
+        tid = b"\x12\x34"
+        flags = b"\x01\x00"  # RD
+        qd = b"\x00\x01"; an = ns = ar = b"\x00\x00"
+        qname = b"".join(len(l).to_bytes(1, "big") + l.encode() for l in name.split(".")) + b"\x00"
+        return tid + flags + qd + an + ns + ar + qname + b"\x00\x01" + b"\x00\x01"  # A / IN
+
+    def _dns_parse_ips(self, data):
+        import struct
+        ips = []
+        try:
+            if len(data) < 12:
+                return ips
+            ancount = struct.unpack(">H", data[6:8])[0]
+            p = 12
+            while p < len(data):
+                b = data[p]
+                if b == 0:
+                    p += 1
+                    break
+                if b & 0xC0 == 0xC0:
+                    p += 2
+                    break
+                p += 1 + b
+            p += 4  # type + class вопроса
+            for _ in range(ancount):
+                if p + 10 > len(data):
+                    break
+                atype = struct.unpack(">H", data[p:p+2])[0]
+                p += 8   # type, class, ttl
+                rdlen = struct.unpack(">H", data[p:p+2])[0]
+                p += 2
+                if atype == 1 and rdlen == 4 and p + rdlen <= len(data):
+                    ips.append(".".join(str(b) for b in data[p:p+rdlen]))
+                p += rdlen
+        except Exception:
+            pass
+        return ips
+
+    def _dns_query(self, server, port, name="youtube.com", timeout=2):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(timeout)
+            s.sendto(self._dns_build_query(name), (server, port))
+            data, _ = s.recvfrom(512)
+            return self._dns_parse_ips(data)
+        except Exception:
+            return []
+
+    def _system_dns_ok(self):
+        try:
+            socket.getaddrinfo("www.youtube.com", 443, socket.AF_INET)
+            return True
+        except Exception:
+            return False
+
+    def _find_working_dns(self):
+        """Первый DNS-сервер, реально отвечающий A-записью: byedns 54:53/53:53 → публичные."""
+        for host, port in (("127.0.0.54", 53), ("127.0.0.53", 53),
+                           ("8.8.8.8", 53), ("1.1.1.1", 53),
+                           ("77.88.8.8", 53), ("94.140.14.14", 53)):
+            try:
+                if self._dns_query(host, port):
+                    return host, port
+            except Exception:
+                continue
+        return None
+
+    def _detect_byedns_target(self):
+        """Адрес:порт, где реально слушает byedns (zapret DNS). 127.0.0.54:53 → 127.0.0.53:53."""
+        for host, port in (("127.0.0.54", 53), ("127.0.0.53", 53)):
+            try:
+                s = socket.create_connection((host, port), timeout=2)
+                s.close()
+                return host, port
+            except Exception:
+                pass
+        return None
+
+    def _sudo_no_password(self):
+        try:
+            return subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True, timeout=5).returncode == 0
+        except Exception:
+            return False
+
+    def _install_dns_dnat(self, target):
+        """Ставит DNAT DNS на target (host:port). Возвращает True при успехе."""
+        host, port_s = (target if isinstance(target, tuple) else (target.split(":")))
+        port = int(port_s) if port_s else 53
+        if f"{host}:{port}" != getattr(self, "zapret_dnat_target", "127.0.0.54:53"):
+            self.zapret_dnat_target = f"{host}:{port}"
+        import subprocess
+        rule_udp = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53",
+                    "!", "-d", host, "-j", "DNAT", "--to-destination", f"{host}:{port}"]
+        rule_tcp = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53",
+                    "!", "-d", host, "-j", "DNAT", "--to-destination", f"{host}:{port}"]
+        try:
+            ok = True
+            for rule in (rule_udp, rule_tcp):
+                r = subprocess.run(rule, capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    ok = False
+                    self._log_raw(f"  ❌ Ошибка iptables: {r.stderr.strip()}")
+            if ok:
+                self._log_raw(f"  ✅ DNS перенаправлен на byedns {host}:{port}")
+            return ok
+        except Exception:
+            return False
+
+    def _maybe_auto_dns_dnat(self):
+        """Если системный DNS мёртв, byedns жив и sudo без пароля — чинит DNS сам (не ждём кнопку)."""
+        self.zapret_dnat_attempted = True
+        if self._system_dns_ok():
+            return True
+        target = self._detect_byedns_target()
+        if not target:
+            return False
+        if not self._sudo_no_password():
+            return False
+        return self._install_dns_dnat(target)
+
+    def _direct_route_ok(self):
+        """Прямой маршрут жив: системный DNS отвечает ИЛИ найден рабочий DNS (byedns) —
+        и TCP 443 до youtube/twitch по разрешаемым адресам. Пытается починить DNS DNAT'ом,
+        если byedns жив и sudo без пароля."""
+        ips = []
+        if self._system_dns_ok() and not getattr(self, "zapret_dnat_attempted", False):
+            try:
+                ips = [info[4][0] for info in socket.getaddrinfo("www.youtube.com", 443, socket.AF_INET)]
+            except Exception:
+                ips = []
+        else:
+            self._maybe_auto_dns_dnat()
+            try:
+                working = self._find_working_dns()
+                if working:
+                    for name in ("www.youtube.com", "youtube.com", "twitch.tv"):
+                        ips += self._dns_query(working[0], working[1], name)[:2]
+            except Exception:
+                pass
+        ips = ips[:4]
+        if not ips:
+            return False
+        for ip in ips:
+            if self._tcp_probe(ip, 443, 3):
+                return True
+        return self._tcp_probe("www.youtube.com", 443, 3) or self._tcp_probe("twitch.tv", 443, 3)
+
     def _cheap_probe_routes(self):
         """Быстрая TCP-проба всех кандидатов + HTTP-проверка curl, когда порт открыт.
         Порт закрыт → кандидат мёртв до первого URL (окно «кликнули сразу после старта»).
@@ -423,8 +574,7 @@ class VideoDownloaderApp:
         for route in self.route_candidates:
             key = self._route_key(route)
             if route["kind"] == "direct":
-                self.route_alive[key] = (self._tcp_probe("www.youtube.com", 443, 3)
-                                         or self._tcp_probe("twitch.tv", 443, 3))
+                self.route_alive[key] = self._direct_route_ok()
             else:
                 host, port = self._parse_proxy_host_port(route["url"])
                 if not (host and port):
@@ -446,7 +596,7 @@ class VideoDownloaderApp:
         for route in self.route_candidates:
             key = self._route_key(route)
             if route["kind"] == "direct":
-                ok = self._tcp_probe("www.youtube.com", 443, 3) or self._tcp_probe("twitch.tv", 443, 3)
+                ok = self._direct_route_ok()
             else:
                 host, port = "127.0.0.1", 1080
                 url = route["url"] or ""
@@ -485,7 +635,13 @@ class VideoDownloaderApp:
             self._probe_all_routes(log_table=False)
             winner = self._active_route()
             label = winner["label"] if winner else "нет рабочего маршрута"
-            self._set_status(f"Маршрут: {label}")
+            hint = ""
+            dw = winner["kind"] == "direct" and not self.route_alive.get("direct:direct", True)
+            if dw and self._detect_byedns_target():
+                hint = " — DNS не отвечает, нажмите «Настроить zapret»"
+            elif dw:
+                hint = " — нет интернета/DNS"
+            self._set_status(f"Маршрут: {label}{hint}")
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -615,62 +771,52 @@ class VideoDownloaderApp:
         messagebox.showinfo("Маршруты", f"Рабочий маршрут: {label}\n\nПолная таблица — в журнале процесса.")
 
     def setup_zapret_dns(self):
-        """Устанавливает iptables правила для перенаправления DNS на zapret (только Linux)."""
+        """Ставит DNAT DNS на byedns (только Linux). Сам находит живой byedns (54:53/53:53),
+        при живом byedns и sudo без пароля ставит правила автоматически; иначе внятно пишет,
+        что делать. Если системный DNS жив — редирект не нужен, не ломаем рабочий DNS."""
         if os.name == "nt":
             self._log_raw("  ⚠️  zapret DNS доступен только на Linux")
             messagebox.showwarning("Внимание", "zapret DNS работает только на Linux")
             return
-        # Правила DNAT ведут на 127.0.0.54:53 (byedns) — проверяем именно этот адрес,
-        # а не 127.0.0.1:53 (системный stub-резолвер). Иначе кнопка врёт при живом zapret.
-        if not self._tcp_probe("127.0.0.54", 53, 2):
-            easy = self._easyzapret_dir()
-            direct_ok = self.route_alive.get("direct:direct")
-            if easy:
-                self._log_raw(f"  ❌ easyzapret найден ({easy}), но byedns не слушает 127.0.0.54:53")
-                messagebox.showwarning("Внимание", f"easyzapret найден ({easy}),\n"
-                                        "но byedns не слушает 127.0.0.54:53.\n"
-                                        "Проверьте, что в конфиге поднят byedns, и нажмите «Тест» — "
-                                        "если «прямое соединение» живо, DNS-редирект не нужен.")
-            elif direct_ok:
-                self._log_raw("  ℹ️  byedns не слушает 127.0.0.54:53, но прямой маршрут жив — правила не ставятся (не ломаем рабочий DNS)")
-                messagebox.showinfo("zapret", "byedns не найден на 127.0.0.54:53, но прямой маршрут жив:\n"
-                                     "zapret, похоже, работает без DNS-редиректа — правила не нужны.")
-            else:
-                self._log_raw("  ❌ zapret DNS не найден на 127.0.0.54:53 — правила не ставятся")
-                messagebox.showwarning("Внимание", "zapret/byedns не слушает 127.0.0.54:53.\n"
-                                        "Сначала запустите zapret/easyzapret (byedns), затем «Тест».")
-            return
         import subprocess
-        udp_rule = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53",
-                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
-        tcp_rule = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53",
-                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
-        try:
-            for rule in (udp_rule, tcp_rule):
-                result = subprocess.run(rule, capture_output=True, text=True, timeout=10)
-                if result.returncode != 0:
-                    self._log_raw(f"  ❌ Ошибка iptables: {result.stderr.strip()}")
-                    messagebox.showerror("Ошибка", f"Не удалось установить правила:\n{result.stderr.strip()}")
-                    return
-            self._log_raw("  ✅ iptables правила для zapret установлены")
-            messagebox.showinfo("Готово", "DNS-трафик перенаправлен на zapret.\n"
-                                "yt-dlp будет использовать системный DNS.\n\n"
-                                "Правила будут удалены при закрытии приложения.")
-            threading.Thread(target=self._probe_all_routes, kwargs={"log_table": False}, daemon=True).start()
-        except subprocess.TimeoutExpired:
-            self._log_raw("  ❌ Таймаут iptables")
-            messagebox.showerror("Ошибка", "Таймаут команды iptables")
-        except Exception as e:
-            self._log_raw(f"  ❌ Ошибка: {e}")
-            messagebox.showerror("Ошибка", str(e))
+        target = self._detect_byedns_target()
+        if not target and self._system_dns_ok():
+            self._log_raw("  ℹ️  системный DNS отвечает — zapret DNS-редирект не нужен")
+            messagebox.showinfo("zapret", "Системный DNS сейчас отвечает.\n"
+                                "Редирект DNS не нужен — обход уже работает напрямую.")
+            return
+        if not target:
+            self._log_raw("  ❌ byedns не найден (127.0.0.54:53 / 127.0.0.53:53 не слушают)")
+            messagebox.showwarning("Внимание", "byedns (zapret DNS) не найден: 127.0.0.54:53 и "
+                                    "127.0.0.53:53 не слушают.\nЗапустите zapret/easyzapret "
+                                    "(с byedns) и нажмите «Тест» ещё раз.")
+            return
+        host, port = target
+        if self._sudo_no_password():
+            if self._install_dns_dnat(target):
+                self._log_raw("  ✅ DNS перенаправлен на byedns автоматически (sudo без пароля)")
+                self._set_status("Маршрут: прямое соединение (DNS через zapret)")
+                threading.Thread(target=self._probe_all_routes, kwargs={"log_table": False}, daemon=True).start()
+                return
+        self._log_raw(f"  ⚠️  byedns найден на {host}:{port}, но нужен sudo для iptables")
+        messagebox.showwarning("Внимание", f"byedns найден на {host}:{port}, но для iptables нужен пароль sudo.\n"
+                                "Нажмите ОК — спросит sudo (в терминале).")
+        if not self._install_dns_dnat(target):
+            messagebox.showerror("Ошибка", f"Не удалось поставить DNAT DNS на {host}:{port}:\n"
+                                  "sudo не выполнен или iptables недоступен.")
+            return
+        self._set_status("Маршрут: прямое соединение (DNS через zapret)")
+        threading.Thread(target=self._probe_all_routes, kwargs={"log_table": False}, daemon=True).start()
 
     def cleanup_zapret_dns(self):
-        """Удаляет iptables правила zapret."""
+        """Удаляет iptables правила zapret (цель — из последнего установленного DNAT)."""
         import subprocess
+        target = getattr(self, "zapret_dnat_target", "127.0.0.54:53")
+        host, port_s = target.split(":") if ":" in target else (target, "53")
         udp_rule = ["sudo", "iptables", "-t", "nat", "-D", "OUTPUT", "-p", "udp", "--dport", "53",
-                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
+                     "!", "-d", host, "-j", "DNAT", "--to-destination", f"{host}:{port_s}"]
         tcp_rule = ["sudo", "iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "--dport", "53",
-                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
+                     "!", "-d", host, "-j", "DNAT", "--to-destination", f"{host}:{port_s}"]
         for rule in (udp_rule, tcp_rule):
             try:
                 subprocess.run(rule, capture_output=True, text=True, timeout=10)
