@@ -400,9 +400,42 @@ class VideoDownloaderApp:
                 return route
         return {"kind": "direct", "url": None, "label": "прямое соединение"}
 
-    def _probe_all_routes(self, log_table=False):
-        """Дешёвая проба всех кандидатов + авторитетный yt-dlp dry-run первого живого."""
+    def _parse_proxy_host_port(self, url):
+        """host, port из proxy-url (scheme://host:port). None при разборе."""
+        if not url:
+            return None, None
+        host_port = url.split("://", 1)[1] if "://" in url else url
+        if ":" in host_port:
+            host, port_s = host_port.rsplit(":", 1)
+            try:
+                port = int(port_s)
+            except Exception:
+                port = None
+            return host or None, port
+        return host_port or None, None
+
+    def _cheap_probe_routes(self):
+        """Быстрая TCP-проба всех кандидатов БЕЗ dry-run (миллисекунды-секунды).
+        Гарантирует, что прокси с закрытым/отказавшим портом помечается мёртвым
+        до первого URL — даже если фоновый зонд ещё не дошёл (кликнули «Скачать»
+        сразу после старта). direct — проба 443 до youtube/twitch."""
         self._ensure_candidates()
+        for route in self.route_candidates:
+            key = self._route_key(route)
+            if route["kind"] == "direct":
+                self.route_alive[key] = (self._tcp_probe("www.youtube.com", 443, 3)
+                                         or self._tcp_probe("twitch.tv", 443, 3))
+            else:
+                host, port = self._parse_proxy_host_port(route["url"])
+                if host and port:
+                    self.route_alive[key] = self._tcp_probe(host, port, 2)
+                else:
+                    self.route_alive[key] = False
+        return self.route_alive
+
+    def _probe_all_routes(self, log_table=False):
+        """Дешёвая TCP-проба всех кандидатов + авторитетный yt-dlp dry-run первого живого."""
+        self._cheap_probe_routes()
         if log_table:
             self._log_raw("\n🔍 Проверка маршрутов:")
         alive = {}
@@ -715,6 +748,10 @@ class VideoDownloaderApp:
 
     def download_process(self, urls):
         try:
+            # Актуальная TCP-проба до первого URL (быстро): закрывает окно
+            # «кликнули сразу после старта» — мёртвый прокси из поля не уйдёт в yt-dlp
+            self._cheap_probe_routes()
+
             folder = self.folder_path.get()
             total = len(urls)
 
