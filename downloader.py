@@ -415,10 +415,10 @@ class VideoDownloaderApp:
         return host_port or None, None
 
     def _cheap_probe_routes(self):
-        """Быстрая TCP-проба всех кандидатов БЕЗ dry-run (миллисекунды-секунды).
-        Гарантирует, что прокси с закрытым/отказавшим портом помечается мёртвым
-        до первого URL — даже если фоновый зонд ещё не дошёл (кликнули «Скачать»
-        сразу после старта). direct — проба 443 до youtube/twitch."""
+        """Быстрая TCP-проба всех кандидатов + HTTP-проверка curl, когда порт открыт.
+        Порт закрыт → кандидат мёртв до первого URL (окно «кликнули сразу после старта»).
+        Порт открыт, но прокси не проводит трафик (curl -x отказался/таймаут) → тоже мёртв,
+        если curl есть; без curl TCP-ок считается живым, решает dry-run."""
         self._ensure_candidates()
         for route in self.route_candidates:
             key = self._route_key(route)
@@ -427,10 +427,14 @@ class VideoDownloaderApp:
                                          or self._tcp_probe("twitch.tv", 443, 3))
             else:
                 host, port = self._parse_proxy_host_port(route["url"])
-                if host and port:
-                    self.route_alive[key] = self._tcp_probe(host, port, 2)
-                else:
+                if not (host and port):
                     self.route_alive[key] = False
+                    continue
+                if not self._tcp_probe(host, port, 2):
+                    self.route_alive[key] = False
+                    continue
+                curl_ok = self._proxy_probe_curl(route["url"])
+                self.route_alive[key] = curl_ok is not False  # None (curl нет) → TCP-ок жив до dry-run
         return self.route_alive
 
     def _probe_all_routes(self, log_table=False):
@@ -777,6 +781,15 @@ class VideoDownloaderApp:
 
                     self._log_raw(f"  🧭 [{route_idx+1}/{len(route_list)}] маршрут: {route['label']}")
                     self._set_status(f"Маршрут: {route['label']}")
+
+                    # LAST line of defense: don't Popen yt-dlp into a port that refuses right now
+                    if route["kind"] == "proxy" and route["url"]:
+                        ph, pp = self._parse_proxy_host_port(route["url"])
+                        if not (ph and pp and self._tcp_probe(ph, pp, 2)):
+                            self.route_alive[self._route_key(route)] = False
+                            self._log_raw(f"  ⏭ маршрут {route['label']} мёртв (порт не отвечает) — пропускаю", "logWarning")
+                            threading.Thread(target=self._probe_all_routes, kwargs={"log_table": False}, daemon=True).start()
+                            continue
 
                     # Формируем команду yt-dlp для этого маршрута
                     command = ["yt-dlp", "--newline", "--no-warnings",
