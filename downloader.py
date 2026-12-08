@@ -55,15 +55,16 @@ class VideoDownloaderApp:
         self.audio_only_var = tk.BooleanVar(value=False)
         self.proxy_var = tk.StringVar(value="")  # прокси для обхода блокировки
         self.is_downloading = False
+        self.download_thread = None
         self.cancel_event = threading.Event()
         self.progress_value = tk.DoubleVar(value=0)
         self.status_text = tk.StringVar(value="Готов к загрузке")
         self.current_process = None  # текущий subprocess
 
         self._load_settings()
-        self._check_dependencies()
         self._setup_styles()
         self.setup_ui()
+        self._check_dependencies()
 
     def _settings_path(self):
         return os.path.join(os.path.expanduser("~"), ".vibe-downloader.json")
@@ -250,6 +251,14 @@ class VideoDownloaderApp:
         btn.bind("<Leave>", lambda e: btn.config(bg=bg_color))
         return btn
 
+    def _set_progress(self, value):
+        if self.progress_value.get() == value:
+            return
+        self.root.after(0, lambda v=value: self.progress_value.set(v))
+
+    def _set_status(self, message):
+        self.root.after(0, lambda m=message: self.status_text.set(m))
+
     # ── UI builder ───────────────────────────────────────────────────
     def setup_ui(self):
         padding = 16
@@ -303,6 +312,9 @@ class VideoDownloaderApp:
         self._nord_entry(proxy_row, self.proxy_var, width=55).pack(side=tk.LEFT, fill="x", expand=True, padx=(0, 6))
         self.btn_test_proxy = self._nord_button(proxy_row, "Тест", self.test_proxy, bg_color=NORD["cyan"], font=("Segoe UI", 10))
         self.btn_test_proxy.pack(side=tk.LEFT)
+        self.btn_setup_zapret = self._nord_button(proxy_frame, "Настроить zapret", self.setup_zapret_dns,
+                                                   bg_color=NORD["cyan"], font=("Segoe UI", 10))
+        self.btn_setup_zapret.pack(anchor="w", pady=(6, 0))
 
         # ── 4. Progress ──
         progress_frame = tk.Frame(main, bg=NORD["bg"])
@@ -361,13 +373,10 @@ class VideoDownloaderApp:
             return
         self.cancel_event.set()
         # Graceful cancel: только флаг, без terminate()
-        # yt-dlp завершит текущий URL и остановится на следующем цикле
+        # yt-dlp завершит текущий URL и остановится на следующем цикле;
+        # сброс кнопок/статуса происходит в finally метода download_process
         self._log_raw("  ⛔ Загрузка отменена пользователем...")
-        self.is_downloading = False
-        self.root.after(0, lambda: self.btn_download.config(state=tk.NORMAL, text="▶  Скачать"))
-        self.root.after(0, lambda: self.btn_cancel.config(state=tk.DISABLED))
-        self.root.after(0, lambda: self.status_text.set("Отменено"))
-        self.root.after(0, lambda: self.status_label.config(text="Отменено"))
+        self.btn_cancel.config(state=tk.DISABLED)
 
     def test_proxy(self):
         proxy = self.proxy_var.get().strip()
@@ -387,6 +396,9 @@ class VideoDownloaderApp:
             s.close()
             self._log_raw("  ✅ Прокси доступен (TCP соединение установлено)")
             # Проверяем выход в интернет
+            if not shutil.which("curl"):
+                self._log_raw("  ❌ curl не найден — установите curl для проверки прокси")
+                return
             import subprocess
             result = subprocess.run(
                 ["curl", "-x", proxy, "--connect-timeout", "5", "-o", "/dev/null", "-s", "-w", "%{http_code}", "https://www.youtube.com"],
@@ -403,14 +415,57 @@ class VideoDownloaderApp:
         except Exception as e:
             self._log_raw(f"  ❌ Ошибка: {e}")
 
+    def setup_zapret_dns(self):
+        """Устанавливает iptables правила для перенаправления DNS на zapret (только Linux)."""
+        if os.name == "nt":
+            self._log_raw("  ⚠️  zapret DNS доступен только на Linux")
+            messagebox.showwarning("Внимание", "zapret DNS работает только на Linux")
+            return
+        import subprocess
+        udp_rule = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53",
+                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
+        tcp_rule = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53",
+                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
+        try:
+            for rule in (udp_rule, tcp_rule):
+                result = subprocess.run(rule, capture_output=True, text=True, timeout=10)
+                if result.returncode != 0:
+                    self._log_raw(f"  ❌ Ошибка iptables: {result.stderr.strip()}")
+                    messagebox.showerror("Ошибка", f"Не удалось установить правила:\n{result.stderr.strip()}")
+                    return
+            self._log_raw("  ✅ iptables правила для zapret установлены")
+            messagebox.showinfo("Готово", "DNS-трафик перенаправлен на zapret.\n"
+                                "yt-dlp будет использовать системный DNS.\n\n"
+                                "Правила будут удалены при закрытии приложения.")
+        except subprocess.TimeoutExpired:
+            self._log_raw("  ❌ Таймаут iptables")
+            messagebox.showerror("Ошибка", "Таймаут команды iptables")
+        except Exception as e:
+            self._log_raw(f"  ❌ Ошибка: {e}")
+            messagebox.showerror("Ошибка", str(e))
+
+    def cleanup_zapret_dns(self):
+        """Удаляет iptables правила zapret."""
+        import subprocess
+        udp_rule = ["sudo", "iptables", "-t", "nat", "-D", "OUTPUT", "-p", "udp", "--dport", "53",
+                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
+        tcp_rule = ["sudo", "iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "--dport", "53",
+                     "!", "-d", "127.0.0.54", "-j", "DNAT", "--to-destination", "127.0.0.54:53"]
+        for rule in (udp_rule, tcp_rule):
+            try:
+                subprocess.run(rule, capture_output=True, text=True, timeout=10)
+            except Exception:
+                pass  # ignore errors on cleanup
+
     def log(self, message, tag=None):
         """Запись в лог с опциональным тегом для цвета."""
         self.log_text.config(state="normal")
+        start = self.log_text.index(tk.END)
         self.log_text.insert(tk.END, message + "\n")
         if tag:
             self.log_text.tag_config(tag, foreground=NORD[tag])
             end = self.log_text.index(tk.END + "-2c")
-            self.log_text.tag_add(tag, end + "-2c", end)
+            self.log_text.tag_add(tag, start, end)
         self.log_text.see(tk.END) # Автоскролл вниз
         self.log_text.config(state="disabled")
 
@@ -427,7 +482,7 @@ class VideoDownloaderApp:
         self.log(message, "logInfo")
 
     def start_download(self):
-        if self.is_downloading:
+        if self.is_downloading or (self.download_thread and self.download_thread.is_alive()):
             return
 
         urls = self.urls_text.get("1.0", tk.END).strip().split('\n')
@@ -441,7 +496,7 @@ class VideoDownloaderApp:
         valid_urls = []
         invalid_urls = []
         for url in urls:
-            if re.match(r'^(https?://)?(www\.)?(youtube\.com|youtu\.be|twitch\.tv)/', url):
+            if re.match(r'^(https?://)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be|twitch\.tv)(/.*)?$', url):
                 valid_urls.append(url)
             else:
                 invalid_urls.append(url)
@@ -472,129 +527,131 @@ class VideoDownloaderApp:
         self.log_info("--- Начало загрузки ---")
 
         # Запускаем в отдельном потоке, чтобы окно не зависало
-        threading.Thread(target=self.download_process, args=(urls,), daemon=True).start()
+        self.download_thread = threading.Thread(target=self.download_process, args=(urls,), daemon=True)
+        self.download_thread.start()
 
     def download_process(self, urls):
-        folder = self.folder_path.get()
-        total = len(urls)
+        try:
+            folder = self.folder_path.get()
+            total = len(urls)
 
-        for idx, url in enumerate(urls):
-            if self.cancel_event.is_set():
-                break
-
-            self.log_info(f"\n▶ [{idx+1}/{total}] {url}")
-            self.status_text.set(f"Обработка: {url[:60]}…")
-            self.progress_value.set(0)
-
-            # Формируем команду yt-dlp
-            command = ["yt-dlp", "--newline", "--no-warnings",
-                       "--socket-timeout", "120",
-                       "--retries", "5",
-                       "--fragment-retries", "5",
-                       "--no-check-certificates",
-                       "--concurrent-fragments", "4",
-                       "--remote-components", "ejs:github"]
-
-            # Прокси (если задан)
-            proxy = self.proxy_var.get().strip()
-            if proxy:
-                command.extend(["--proxy", proxy])
-
-            # Cookies из Firefox — yt-dlp сам прочитает (только если Firefox установлен и cookies есть)
-            if shutil.which("firefox") or self._firefox_cookies_exist():
-                command.extend(["--cookies-from-browser", "firefox"])
-
-            # Настройки качества
-            if self.audio_only_var.get():
-                command.extend(["-x", "--audio-format", "mp3"])
-            else:
-                quality = self.quality_var.get()
-                fmt = self._QUALITY_MAP.get(quality, "bestvideo+bestaudio")
-                command.extend(["-f", fmt])
-
-            # Путь сохранения
-            command.extend(["-o", f"{folder}/%(title)s.%(ext)s", url])
-
-            # Retry loop — если прокси оборвал соединение, перезапускаем
-            max_retries = 3
-            for attempt in range(max_retries):
+            for idx, url in enumerate(urls):
                 if self.cancel_event.is_set():
                     break
 
-                try:
-                    process = subprocess.Popen(
-                        command,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        bufsize=1,
-                        text=False
-                    )
-                    self.current_process = process
-                    current_percent = 0.0
+                self._log_raw(f"\n▶ [{idx+1}/{total}] {url}")
+                self._set_status(f"Обработка: {url[:60]}…")
+                self._set_progress(0)
 
-                    for raw_line in iter(process.stdout.readline, b""):
-                        if self.cancel_event.is_set():
-                            process.terminate()
-                            break
-                        try:
-                            line = raw_line.decode("utf-8", errors="replace").strip()
-                        except Exception:
-                            continue
+                # Формируем команду yt-dlp
+                command = ["yt-dlp", "--newline", "--no-warnings",
+                           "--socket-timeout", "120",
+                           "--retries", "5",
+                           "--fragment-retries", "5",
+                           "--concurrent-fragments", "4",
+                           "-w"]
 
-                        m = re.search(r'\[download\]\s+([\d.]+)%', line)
-                        if m:
-                            pct = float(m.group(1))
-                            self.root.after(0, lambda p=pct: self.progress_value.set(p))
-                            self.root.after(0, lambda s=f"  ⬇ {pct:.1f}%": self._log_raw(s))
-                            continue
+                # Прокси (если задан)
+                proxy = self.proxy_var.get().strip()
+                if proxy:
+                    command.extend(["--proxy", proxy])
 
-                        if "[ffmpeg]" in line or "[Merger]" in line:
-                            self.root.after(0, lambda l=line: self._log_raw(f"  🔄 {l}"))
-                            continue
+                # Cookies из Firefox — yt-dlp сам прочитает (только если Firefox установлен и cookies есть)
+                if shutil.which("firefox") or self._firefox_cookies_exist():
+                    command.extend(["--cookies-from-browser", "firefox"])
 
-                        if "has already been downloaded" in line:
-                            self.root.after(0, lambda: self.log_success("  ✅ Уже скачано."))
-                            current_percent = 100.0
-                            continue
+                # Настройки качества
+                if self.audio_only_var.get():
+                    command.extend(["-x", "--audio-format", "mp3"])
+                else:
+                    quality = self.quality_var.get()
+                    fmt = self._QUALITY_MAP.get(quality, "bestvideo+bestaudio")
+                    command.extend(["-f", fmt, "--merge-output-format", "mp4"])
 
-                        if line and not line.startswith(" "):
-                            self.root.after(0, lambda l=line: self._log_raw(f"  {l}"))
+                # Путь сохранения
+                command.extend(["-o", f"{folder}/%(title)s.%(ext)s", url])
 
-                    process.wait()
-                    self.current_process = None
+                # Retry loop — если прокси оборвал соединение, перезапускаем
+                max_retries = 3
+                for attempt in range(max_retries):
+                    if self.cancel_event.is_set():
+                        break
 
-                    if process.returncode == 0:
-                        break  # Успех
-                    elif attempt < max_retries - 1:
-                        wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
-                        self.root.after(0, lambda w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries})..."))
-                        time.sleep(wait_time)
-                    else:
-                        self.root.after(0, lambda rc=process.returncode: self._log_raw(f"  ❌ Ошибка yt-dlp (код {rc})."))
+                    try:
+                        process = subprocess.Popen(
+                            command,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            bufsize=1,
+                            text=False
+                        )
+                        self.current_process = process
 
-                except Exception as e:
-                    self.current_process = None
-                    if attempt < max_retries - 1:
-                        wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
-                        self.root.after(0, lambda err=e, w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries}): {err}"))
-                        time.sleep(wait_time)
-                    else:
-                        self.root.after(0, lambda err=e: self._log_raw(f"  ❌ Системная ошибка: {err}"))
+                        for raw_line in iter(process.stdout.readline, b""):
+                            if self.cancel_event.is_set():
+                                process.terminate()
+                                break
+                            try:
+                                line = raw_line.decode("utf-8", errors="replace").strip()
+                            except Exception:
+                                continue
 
-            # Прогресс по задачам
-            task_percent = ((idx + 1) / total) * 100
-            self.progress_value.set(task_percent)
+                            m = re.search(r'\[download\]\s+([\d.]+)%', line)
+                            if m:
+                                pct = float(m.group(1))
+                                self.root.after(0, lambda p=pct: self._set_progress(p))
+                                self.root.after(0, lambda s=f"  ⬇ {pct:.1f}%": self._log_raw(s))
+                                continue
 
-        self.current_process = None
-        self.progress_value.set(100.0 if not self.cancel_event.is_set() else self.progress_value.get())
-        self.root.after(0, lambda: (
-            self.log_success("\n--- Все задачи выполнены ---") if not self.cancel_event.is_set()
-            else self.log_warning("\n--- Отменено ---")
-        ))
-        self.root.after(0, lambda: self.status_text.set("Готов к загрузке"))
-        self.is_downloading = False
-        self.root.after(0, lambda: self.btn_download.config(state=tk.NORMAL, text="▶  Скачать"))
-        self.root.after(0, lambda: self.btn_cancel.config(state=tk.DISABLED))
+                            if "[ffmpeg]" in line or "[Merger]" in line:
+                                self.root.after(0, lambda l=line: self._log_raw(f"  🔄 {l}"))
+                                continue
+
+                            if "has already been downloaded" in line:
+                                self.root.after(0, lambda: self.progress_value.set(100.0))
+                                self.root.after(0, lambda: self.log_success("  ✅ Уже скачано."))
+                                continue
+
+                            if line and not line.startswith(" "):
+                                self.root.after(0, lambda l=line: self._log_raw(f"  {l}"))
+
+                        process.wait()
+                        self.current_process = None
+
+                        if process.returncode == 0:
+                            break  # Успех
+                        elif attempt < max_retries - 1:
+                            wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
+                            self.root.after(0, lambda w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries})..."))
+                            time.sleep(wait_time)
+                        else:
+                            self.root.after(0, lambda rc=process.returncode: self._log_raw(f"  ❌ Ошибка yt-dlp (код {rc})."))
+
+                    except Exception as e:
+                        self.current_process = None
+                        if attempt < max_retries - 1:
+                            wait_time = 2 ** (attempt + 1)  # экспоненциальный: 2, 4, 8
+                            self.root.after(0, lambda err=e, w=wait_time: self._log_raw(f"  ⏳ Перезапуск через {w}с (попытка {attempt+2}/{max_retries}): {err}"))
+                            time.sleep(wait_time)
+                        else:
+                            self.root.after(0, lambda err=e: self._log_raw(f"  ❌ Системная ошибка: {err}"))
+
+                # Прогресс по задачам
+                task_percent = ((idx + 1) / total) * 100
+                self._set_progress(task_percent)
+
+            if not self.cancel_event.is_set():
+                self._set_progress(100.0)
+        finally:
+            # Сброс состояния UI в любом случае — успех, ошибка или исключение в потоке
+            self.current_process = None
+            self.is_downloading = False
+            self.download_thread = None
+            all_done = not self.cancel_event.is_set()
+            self._set_status("Готов к загрузке")
+            self.root.after(0, lambda: self.log_success("\n--- Все задачи выполнены ---") if all_done else self.log_warning("\n--- Отменено ---"))
+            self.root.after(0, lambda: self.btn_download.config(state=tk.NORMAL, text="▶  Скачать"))
+            self.root.after(0, lambda: self.btn_cancel.config(state=tk.DISABLED))
 
     def _log_raw(self, message):
         """Безопасная запись в лог из любого потока (через root.after)."""
@@ -602,6 +659,9 @@ class VideoDownloaderApp:
 
     def _on_progress_change(self, *_args):
         """Обновление статусного лейбла при изменении прогресс-бара."""
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, self._on_progress_change)
+            return
         v = int(self.progress_value.get())
         current = self.status_text.get()
         # Если статус не "Готов" — значит идёт загрузка
@@ -616,5 +676,5 @@ if __name__ == "__main__":
     app = VideoDownloaderApp(root)
 
     # Сохраняем настройки при закрытии
-    root.protocol("WM_DELETE_WINDOW", lambda: (app._save_settings(), root.destroy()))
+    root.protocol("WM_DELETE_WINDOW", lambda: (app.cleanup_zapret_dns(), app._save_settings(), root.destroy()))
     root.mainloop()
