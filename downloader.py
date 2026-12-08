@@ -571,10 +571,25 @@ class VideoDownloaderApp:
             self._log_raw("  ⚠️  zapret DNS доступен только на Linux")
             messagebox.showwarning("Внимание", "zapret DNS работает только на Linux")
             return
-        # Дешёвая проверка, что byedns вообще слушает — иначе не врём молча
-        if not self._tcp_probe("127.0.0.1", 53, 2):
-            self._log_raw("  ❌ zapret DNS не найден на 127.0.0.1:53 — правила не ставятся")
-            messagebox.showwarning("Внимание", "zapret DNS не слушает 127.0.0.1:53.\nСначала запустите zapret/easyzapret.")
+        # Правила DNAT ведут на 127.0.0.54:53 (byedns) — проверяем именно этот адрес,
+        # а не 127.0.0.1:53 (системный stub-резолвер). Иначе кнопка врёт при живом zapret.
+        if not self._tcp_probe("127.0.0.54", 53, 2):
+            easy = self._easyzapret_dir()
+            direct_ok = self.route_alive.get("direct:direct")
+            if easy:
+                self._log_raw(f"  ❌ easyzapret найден ({easy}), но byedns не слушает 127.0.0.54:53")
+                messagebox.showwarning("Внимание", f"easyzapret найден ({easy}),\n"
+                                        "но byedns не слушает 127.0.0.54:53.\n"
+                                        "Проверьте, что в конфиге поднят byedns, и нажмите «Тест» — "
+                                        "если «прямое соединение» живо, DNS-редирект не нужен.")
+            elif direct_ok:
+                self._log_raw("  ℹ️  byedns не слушает 127.0.0.54:53, но прямой маршрут жив — правила не ставятся (не ломаем рабочий DNS)")
+                messagebox.showinfo("zapret", "byedns не найден на 127.0.0.54:53, но прямой маршрут жив:\n"
+                                     "zapret, похоже, работает без DNS-редиректа — правила не нужны.")
+            else:
+                self._log_raw("  ❌ zapret DNS не найден на 127.0.0.54:53 — правила не ставятся")
+                messagebox.showwarning("Внимание", "zapret/byedns не слушает 127.0.0.54:53.\n"
+                                        "Сначала запустите zapret/easyzapret (byedns), затем «Тест».")
             return
         import subprocess
         udp_rule = ["sudo", "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53",
