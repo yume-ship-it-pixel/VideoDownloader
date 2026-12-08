@@ -67,6 +67,7 @@ class VideoDownloaderApp:
         self.route_alive = {}        # route_key -> bool (только в памяти, не персистится)
         self.route_stale = set()     # route_key, помеченные мёртвыми после провала URL
         self.route_probe_done = False
+        self.last_error_line = ""    # последняя строка yt-dlp — для диагностики
 
         self._load_settings()
         self._setup_styles()
@@ -302,15 +303,26 @@ class VideoDownloaderApp:
         except Exception:
             return False
 
+    def _clean_env(self):
+        """Окружение yt-dlp/curl без унаследованных прокси-переменных:
+        маршрут управляется явно (--proxy или его отсутствие), env не должен перетягивать мёртвый VPN."""
+        env = dict(os.environ)
+        for var in ("http_proxy", "https_proxy", "all_proxy",
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+            env.pop(var, None)
+        return env
+
     def _yt_dlp_probe(self, route):
         """Авторитетная проба маршрута сухим прогоном yt-dlp (ловит DPI-RST, чего connect() не видит)."""
         test_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         cmd = ["yt-dlp", "--no-warnings", "--socket-timeout", "15", "--print", "title"]
         if route["kind"] == "proxy" and route["url"]:
             cmd += ["--proxy", route["url"]]
+        else:
+            cmd += ["--proxy", ""]  # direct: не наследовать env-прокси
         cmd += [test_url]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=25, env=self._clean_env())
             return r.returncode == 0 and r.stdout.strip()
         except Exception:
             return False
@@ -607,6 +619,7 @@ class VideoDownloaderApp:
             messagebox.showinfo("Готово", "DNS-трафик перенаправлен на zapret.\n"
                                 "yt-dlp будет использовать системный DNS.\n\n"
                                 "Правила будут удалены при закрытии приложения.")
+            threading.Thread(target=self._probe_all_routes, kwargs={"log_table": False}, daemon=True).start()
         except subprocess.TimeoutExpired:
             self._log_raw("  ❌ Таймаут iptables")
             messagebox.showerror("Ошибка", "Таймаут команды iptables")
@@ -735,9 +748,13 @@ class VideoDownloaderApp:
                                "--fragment-retries", "5",
                                "--concurrent-fragments", "4",
                                "-w"]
-                    # --proxy только при proxy-маршруте; direct идёт без флага (системный DNS уже через byedns DNAT)
+                    # --proxy только при proxy-маршруте; direct идёт с явным "--proxy ''" —
+                    # yt-dlp иначе наследует env-переменные (http_proxy/https_proxy/all_proxy)
+                    # от умершего VPN-клиента и льёт в мёртвый прокси мимо живого zapret
                     if route["kind"] == "proxy" and route["url"]:
                         command.extend(["--proxy", route["url"]])
+                    else:
+                        command.extend(["--proxy", ""])
 
                     # Cookies из Firefox — yt-dlp сам прочитает (только если Firefox установлен и cookies есть)
                     if shutil.which("firefox") or self._firefox_cookies_exist():
@@ -766,7 +783,8 @@ class VideoDownloaderApp:
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT,
                                 bufsize=1,
-                                text=False
+                                text=False,
+                                env=self._clean_env(),
                             )
                             self.current_process = process
 
@@ -778,6 +796,9 @@ class VideoDownloaderApp:
                                     line = raw_line.decode("utf-8", errors="replace").strip()
                                 except Exception:
                                     continue
+
+                                if line:
+                                    self.last_error_line = line  # последняя строка — для диагностики отката
 
                                 m = re.search(r'\[download\]\s+([\d.]+)%', line)
                                 if m:
@@ -828,7 +849,8 @@ class VideoDownloaderApp:
                 if not url_ok and not self.cancel_event.is_set():
                     if route_list:
                         self.route_stale.add(self._route_key(route_list[-1]))
-                    self._log_raw("  ⛔ все маршруты исчерпаны, URL пропущен", "logError")
+                    detail = f": {self.last_error_line.strip()[:200]}" if self.last_error_line else ""
+                    self._log_raw(f"  ⛔ все маршруты исчерпаны, URL пропущен{detail}", "logError")
 
                 # Прогресс по задачам
                 task_percent = ((idx + 1) / total) * 100
